@@ -172,14 +172,9 @@ npm run dev
 
 ### 生产环境
 
-1. 构建前端：
+1. 构建前端并启动服务：
 ```bash
-npm run build
-```
-
-2. 启动服务器：
-```bash
-npm run server:start
+npm run build && npm run server:start
 ```
 
 3. 访问 `http://localhost:3000`
