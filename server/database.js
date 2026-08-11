@@ -3,10 +3,14 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import bcrypt from 'bcryptjs';
 import fs from 'fs';
+import config, { createInitialAdminPassword } from './config.js';
+import { HttpError } from './utils/validate.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DB_PATH = path.join(__dirname, '..', 'data.db');
 const BACKUP_DIR = path.join(__dirname, '..', 'backups');
+const BACKUP_NAME_RE = /^backup-\d{4}\.\d{2}\.\d{2}_\d{2}-\d{2}-\d{2}\.json$/;
+const KNOWN_DEFAULT_PASSWORDS = ['admin123'];
 
 if (!fs.existsSync(BACKUP_DIR)) {
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -15,17 +19,22 @@ if (!fs.existsSync(BACKUP_DIR)) {
 let db;
 let SQL;
 
+function assertDbReady() {
+  if (!db) {
+    throw new Error('Database has not been initialized');
+  }
+}
+
 export async function initDatabase() {
   SQL = await initSqlJs();
-  
-  // 尝试加载现有数据库
+
   if (fs.existsSync(DB_PATH)) {
     const fileBuffer = fs.readFileSync(DB_PATH);
     db = new SQL.Database(fileBuffer);
   } else {
     db = new SQL.Database();
   }
-  
+
   db.run(`
     CREATE TABLE IF NOT EXISTS basic (
       id INTEGER PRIMARY KEY,
@@ -35,28 +44,28 @@ export async function initDatabase() {
       seoTitle TEXT, seoKeywords TEXT, seoDescription TEXT, seoSubtitle TEXT
     );
   `);
-  
+
   db.run(`
     CREATE TABLE IF NOT EXISTS tags (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       text TEXT NOT NULL, color TEXT NOT NULL
     );
   `);
-  
+
   db.run(`
     CREATE TABLE IF NOT EXISTS socials (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       label TEXT NOT NULL, icon TEXT NOT NULL, href TEXT NOT NULL
     );
   `);
-  
+
   db.run(`
     CREATE TABLE IF NOT EXISTS about_boxes (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       title TEXT NOT NULL, items TEXT NOT NULL
     );
   `);
-  
+
   db.run(`
     CREATE TABLE IF NOT EXISTS diary (
       id INTEGER PRIMARY KEY, month TEXT NOT NULL, day TEXT NOT NULL,
@@ -64,7 +73,7 @@ export async function initDatabase() {
       visible INTEGER DEFAULT 1
     );
   `);
-  
+
   db.run(`
     CREATE TABLE IF NOT EXISTS playlist (
       id INTEGER PRIMARY KEY, song TEXT NOT NULL, artist TEXT NOT NULL,
@@ -72,7 +81,7 @@ export async function initDatabase() {
       visible INTEGER DEFAULT 1
     );
   `);
-  
+
   db.run(`
     CREATE TABLE IF NOT EXISTS friends (
       id INTEGER PRIMARY KEY, name TEXT NOT NULL, desc TEXT NOT NULL,
@@ -80,7 +89,7 @@ export async function initDatabase() {
       visible INTEGER DEFAULT 1
     );
   `);
-  
+
   db.run(`
     CREATE TABLE IF NOT EXISTS friend_applications (
       id INTEGER PRIMARY KEY, name TEXT NOT NULL, desc TEXT NOT NULL,
@@ -88,13 +97,13 @@ export async function initDatabase() {
       contact TEXT NOT NULL, status TEXT DEFAULT 'pending', created_at TEXT NOT NULL
     );
   `);
-  
+
   db.run(`
     CREATE TABLE IF NOT EXISTS section_visibility (
       section TEXT PRIMARY KEY, visible INTEGER DEFAULT 1
     );
   `);
-  
+
   db.run(`
     CREATE TABLE IF NOT EXISTS admin (
       id INTEGER PRIMARY KEY,
@@ -102,14 +111,25 @@ export async function initDatabase() {
     );
   `);
 
-  // 初始化管理员账号
-  const adminExists = db.exec("SELECT * FROM admin WHERE id = 1");
+  const adminExists = db.exec('SELECT id FROM admin WHERE id = 1');
   if (adminExists.length === 0) {
-    const hashedPassword = bcrypt.hashSync('admin123', 10);
-    db.run("INSERT INTO admin (id, username, password) VALUES (?, ?, ?)", [1, 'admin', hashedPassword]);
+    const bootstrap = createInitialAdminPassword();
+    const hashedPassword = bcrypt.hashSync(bootstrap.password, 12);
+    db.run(
+      'INSERT INTO admin (id, username, password) VALUES (?, ?, ?)',
+      [1, config.admin.defaultUsername, hashedPassword]
+    );
+
+    if (bootstrap.generated) {
+      console.warn('[security] Generated initial admin password (shown once):', bootstrap.password);
+      console.warn('[security] Change this password immediately after first login.');
+    } else if (!bootstrap.fromEnv) {
+      console.warn('[security] Using development default admin credentials. Set ADMIN_PASSWORD before production deploy.');
+    }
+  } else if (isStoredPasswordOneOf(KNOWN_DEFAULT_PASSWORDS)) {
+    console.warn('[security] Admin account still uses a known default password. Change it immediately.');
   }
 
-  // 初始化默认数据
   initDefaultData();
   saveToFile();
 }
@@ -194,13 +214,24 @@ function initDefaultData() {
   }
 }
 
+
 export function saveToFile() {
+  assertDbReady();
   const data = db.export();
   const buffer = Buffer.from(data);
-  fs.writeFileSync(DB_PATH, buffer);
+  const tmpPath = `${DB_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, buffer);
+  try {
+    fs.copyFileSync(tmpPath, DB_PATH);
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      fs.unlinkSync(tmpPath);
+    }
+  }
 }
 
 function queryAll(sql, params = []) {
+  assertDbReady();
   const stmt = db.prepare(sql);
   if (params.length > 0) stmt.bind(params);
   const results = [];
@@ -216,193 +247,372 @@ function queryOne(sql, params = []) {
   return results[0] || null;
 }
 
-function run(sql, params = []) {
+function exec(sql, params = []) {
+  assertDbReady();
   db.run(sql, params);
+}
+
+function run(sql, params = []) {
+  exec(sql, params);
   saveToFile();
 }
 
-// 获取所有数据
-export function getAllData() {
-  const basic = queryOne('SELECT * FROM basic WHERE id = 1');
-  const tags = queryAll('SELECT * FROM tags');
-  const socials = queryAll('SELECT * FROM socials');
-  const aboutBoxes = queryAll('SELECT * FROM about_boxes').map(box => ({
-    ...box,
-    items: JSON.parse(box.items)
-  }));
-  const diary = queryAll('SELECT * FROM diary ORDER BY id DESC');
-  const playlist = queryAll('SELECT * FROM playlist');
-  const friends = queryAll('SELECT * FROM friends');
-  const friendApplications = queryAll('SELECT * FROM friend_applications ORDER BY id DESC');
-  const sectionVisibility = {};
-  queryAll('SELECT * FROM section_visibility').forEach(s => {
-    sectionVisibility[s.section] = s.visible === 1;
-  });
+function mapBasic(basic) {
+  if (!basic) {
+    return {
+      id: 1,
+      siteName: '',
+      siteNameSub: '',
+      ownerName: '',
+      ownerSubtitle: '',
+      bio: '',
+      bioSub: '',
+      statusText: '',
+      quoteText: '',
+      quoteAttr: '',
+      footerSocial: '',
+      footerMadeBy: '',
+      seoTitle: '',
+      seoKeywords: '',
+      seoDescription: '',
+      seoSubtitle: '',
+    };
+  }
 
   return {
-    basic: {
-      id: basic.id,
-      siteName: basic.siteName,
-      siteNameSub: basic.siteNameSub,
-      ownerName: basic.ownerName,
-      ownerSubtitle: basic.ownerSubtitle,
-      bio: basic.bio,
-      bioSub: basic.bioSub,
-      statusText: basic.statusText,
-      quoteText: basic.quoteText,
-      quoteAttr: basic.quoteAttr,
-      footerSocial: basic.footerSocial,
-      footerMadeBy: basic.footerMadeBy,
-      seoTitle: basic.seoTitle || '',
-      seoKeywords: basic.seoKeywords || '',
-      seoDescription: basic.seoDescription || '',
-      seoSubtitle: basic.seoSubtitle || ''
-    },
-    tags: tags.map(t => ({ text: t.text, color: t.color })),
-    socials: socials.map(s => ({ label: s.label, icon: s.icon, href: s.href })),
-    aboutBoxes: aboutBoxes.map(b => ({ title: b.title, items: b.items })),
-    diary: diary.map(d => ({ id: d.id, month: d.month, day: d.day, title: d.title, excerpt: d.excerpt, tag: d.tag, visible: d.visible === 1 })),
-    playlist: playlist.map(p => ({ id: p.id, song: p.song, artist: p.artist, emoji: p.emoji, bg: p.bg, mood: p.mood, visible: p.visible === 1 })),
-    friends: friends.filter(f => f.visible === 1).map(f => ({ id: f.id, name: f.name, desc: f.desc, href: f.href, avatarColor: f.avatarColor, avatarEmoji: f.avatarEmoji })),
-    friend_applications: friendApplications.map(a => ({ ...a })),
-    sectionVisibility
+    id: basic.id,
+    siteName: basic.siteName,
+    siteNameSub: basic.siteNameSub,
+    ownerName: basic.ownerName,
+    ownerSubtitle: basic.ownerSubtitle,
+    bio: basic.bio,
+    bioSub: basic.bioSub,
+    statusText: basic.statusText,
+    quoteText: basic.quoteText,
+    quoteAttr: basic.quoteAttr,
+    footerSocial: basic.footerSocial,
+    footerMadeBy: basic.footerMadeBy,
+    seoTitle: basic.seoTitle || '',
+    seoKeywords: basic.seoKeywords || '',
+    seoDescription: basic.seoDescription || '',
+    seoSubtitle: basic.seoSubtitle || '',
   };
 }
 
-// 获取公开数据（不包含友链）
-export function getPublicData() {
-  const data = getAllData();
-  delete data.friend_applications;
-  return data;
+function buildData({ includeHidden = true, includeApplications = true } = {}) {
+  const basic = queryOne('SELECT * FROM basic WHERE id = 1');
+  const tags = queryAll('SELECT * FROM tags');
+  const socials = queryAll('SELECT * FROM socials');
+  const aboutBoxes = queryAll('SELECT * FROM about_boxes').map((box) => ({
+    ...box,
+    items: safeJsonParse(box.items, []),
+  }));
+
+  let diary = queryAll('SELECT * FROM diary ORDER BY id DESC');
+  let playlist = queryAll('SELECT * FROM playlist');
+  let friends = queryAll('SELECT * FROM friends');
+
+  if (!includeHidden) {
+    diary = diary.filter((d) => d.visible === 1);
+    playlist = playlist.filter((p) => p.visible === 1);
+    friends = friends.filter((f) => f.visible === 1);
+  }
+
+  const sectionVisibility = {};
+  queryAll('SELECT * FROM section_visibility').forEach((s) => {
+    sectionVisibility[s.section] = s.visible === 1;
+  });
+
+  const payload = {
+    basic: mapBasic(basic),
+    tags: tags.map((t) => ({ text: t.text, color: t.color })),
+    socials: socials.map((s) => ({ label: s.label, icon: s.icon, href: s.href })),
+    aboutBoxes: aboutBoxes.map((b) => ({ title: b.title, items: b.items })),
+    diary: diary.map((d) => ({
+      id: d.id,
+      month: d.month,
+      day: d.day,
+      title: d.title,
+      excerpt: d.excerpt,
+      tag: d.tag,
+      visible: d.visible === 1,
+    })),
+    playlist: playlist.map((p) => ({
+      id: p.id,
+      song: p.song,
+      artist: p.artist,
+      emoji: p.emoji,
+      bg: p.bg,
+      mood: p.mood,
+      visible: p.visible === 1,
+    })),
+    friends: friends.map((f) => ({
+      id: f.id,
+      name: f.name,
+      desc: f.desc,
+      href: f.href,
+      avatarColor: f.avatarColor,
+      avatarEmoji: f.avatarEmoji,
+      visible: f.visible === 1,
+    })),
+    sectionVisibility,
+  };
+
+  if (includeApplications) {
+    const friendApplications = queryAll('SELECT * FROM friend_applications ORDER BY id DESC');
+    payload.friend_applications = friendApplications.map((a) => ({ ...a }));
+  }
+
+  return payload;
 }
 
-// 保存数据
-export function saveAllData(data) {
-  run(`UPDATE basic SET siteName = ?, siteNameSub = ?, ownerName = ?, ownerSubtitle = ?, bio = ?, bioSub = ?, statusText = ?, quoteText = ?, quoteAttr = ?, footerSocial = ?, footerMadeBy = ?, seoTitle = ?, seoKeywords = ?, seoDescription = ?, seoSubtitle = ? WHERE id = 1`, [
-    data.basic.siteName, data.basic.siteNameSub, data.basic.ownerName, data.basic.ownerSubtitle,
-    data.basic.bio, data.basic.bioSub, data.basic.statusText, data.basic.quoteText, data.basic.quoteAttr,
-    data.basic.footerSocial, data.basic.footerMadeBy,
-    data.basic.seoTitle || '', data.basic.seoKeywords || '', data.basic.seoDescription || '', data.basic.seoSubtitle || ''
-  ]);
-
-  // 标签
-  db.run('DELETE FROM tags');
-  data.tags.forEach(t => run('INSERT INTO tags (text, color) VALUES (?, ?)', [t.text, t.color]));
-
-  // 社交链接
-  db.run('DELETE FROM socials');
-  data.socials.forEach(s => run('INSERT INTO socials (label, icon, href) VALUES (?, ?, ?)', [s.label, s.icon, s.href]));
-
-  // 关于我
-  db.run('DELETE FROM about_boxes');
-  data.aboutBoxes.forEach(box => run('INSERT INTO about_boxes (title, items) VALUES (?, ?)', [box.title, JSON.stringify(box.items)]));
-
-  // 日记
-  db.run('DELETE FROM diary');
-  data.diary.forEach(d => run('INSERT INTO diary (id, month, day, title, excerpt, tag, visible) VALUES (?, ?, ?, ?, ?, ?, ?)', [d.id, d.month, d.day, d.title, d.excerpt, d.tag, d.visible ? 1 : 0]));
-
-  // 歌单
-  db.run('DELETE FROM playlist');
-  data.playlist.forEach(p => run('INSERT INTO playlist (id, song, artist, emoji, bg, mood, visible) VALUES (?, ?, ?, ?, ?, ?, ?)', [p.id, p.song, p.artist, p.emoji, p.bg, p.mood, p.visible ? 1 : 0]));
-
-  // 友链
-  db.run('DELETE FROM friends');
-  data.friends.forEach(f => run('INSERT INTO friends (id, name, desc, href, avatarColor, avatarEmoji, visible) VALUES (?, ?, ?, ?, ?, ?, ?)', [f.id, f.name, f.desc, f.href, f.avatarColor, f.avatarEmoji, f.visible !== false ? 1 : 0]));
-
-  // 友链申请
-  db.run('DELETE FROM friend_applications');
-  data.friend_applications.forEach(a => run('INSERT INTO friend_applications (id, name, desc, href, avatarEmoji, avatarColor, contact, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [a.id, a.name, a.desc, a.href, a.avatarEmoji, a.avatarColor, a.contact, a.status, a.created_at]));
-
-  // 板块可见性
-  if (data.sectionVisibility) {
-    Object.entries(data.sectionVisibility).forEach(([section, visible]) => {
-      db.run('INSERT OR REPLACE INTO section_visibility (section, visible) VALUES (?, ?)', [section, visible ? 1 : 0]);
-    });
+function safeJsonParse(value, fallback) {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return fallback;
   }
 }
 
-// 重置数据
+export function getAllData() {
+  return buildData({ includeHidden: true, includeApplications: true });
+}
+
+export function getPublicData() {
+  return buildData({ includeHidden: false, includeApplications: false });
+}
+
+export function saveAllData(data) {
+  assertDbReady();
+
+  exec(
+    `UPDATE basic SET siteName = ?, siteNameSub = ?, ownerName = ?, ownerSubtitle = ?, bio = ?, bioSub = ?, statusText = ?, quoteText = ?, quoteAttr = ?, footerSocial = ?, footerMadeBy = ?, seoTitle = ?, seoKeywords = ?, seoDescription = ?, seoSubtitle = ? WHERE id = 1`,
+    [
+      data.basic.siteName,
+      data.basic.siteNameSub,
+      data.basic.ownerName,
+      data.basic.ownerSubtitle,
+      data.basic.bio,
+      data.basic.bioSub,
+      data.basic.statusText,
+      data.basic.quoteText,
+      data.basic.quoteAttr,
+      data.basic.footerSocial,
+      data.basic.footerMadeBy,
+      data.basic.seoTitle || '',
+      data.basic.seoKeywords || '',
+      data.basic.seoDescription || '',
+      data.basic.seoSubtitle || '',
+    ]
+  );
+
+  exec('DELETE FROM tags');
+  data.tags.forEach((t) => exec('INSERT INTO tags (text, color) VALUES (?, ?)', [t.text, t.color]));
+
+  exec('DELETE FROM socials');
+  data.socials.forEach((s) =>
+    exec('INSERT INTO socials (label, icon, href) VALUES (?, ?, ?)', [s.label, s.icon, s.href])
+  );
+
+  exec('DELETE FROM about_boxes');
+  data.aboutBoxes.forEach((box) =>
+    exec('INSERT INTO about_boxes (title, items) VALUES (?, ?)', [box.title, JSON.stringify(box.items || [])])
+  );
+
+  exec('DELETE FROM diary');
+  data.diary.forEach((d) =>
+    exec(
+      'INSERT INTO diary (id, month, day, title, excerpt, tag, visible) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [d.id, d.month, d.day, d.title, d.excerpt, d.tag, d.visible ? 1 : 0]
+    )
+  );
+
+  exec('DELETE FROM playlist');
+  data.playlist.forEach((p) =>
+    exec(
+      'INSERT INTO playlist (id, song, artist, emoji, bg, mood, visible) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [p.id, p.song, p.artist, p.emoji, p.bg, p.mood, p.visible ? 1 : 0]
+    )
+  );
+
+  exec('DELETE FROM friends');
+  data.friends.forEach((f) =>
+    exec(
+      'INSERT INTO friends (id, name, desc, href, avatarColor, avatarEmoji, visible) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [f.id, f.name, f.desc, f.href, f.avatarColor, f.avatarEmoji, f.visible !== false ? 1 : 0]
+    )
+  );
+
+  exec('DELETE FROM friend_applications');
+  data.friend_applications.forEach((a) =>
+    exec(
+      'INSERT INTO friend_applications (id, name, desc, href, avatarEmoji, avatarColor, contact, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        a.id,
+        a.name,
+        a.desc,
+        a.href,
+        a.avatarEmoji,
+        a.avatarColor,
+        a.contact,
+        a.status || 'pending',
+        a.created_at || new Date().toISOString().replace('T', ' ').slice(0, 19),
+      ]
+    )
+  );
+
+  if (data.sectionVisibility) {
+    Object.entries(data.sectionVisibility).forEach(([section, visible]) => {
+      exec('INSERT OR REPLACE INTO section_visibility (section, visible) VALUES (?, ?)', [
+        section,
+        visible ? 1 : 0,
+      ]);
+    });
+  }
+
+  saveToFile();
+}
+
+export function createFriendApplication({
+  name,
+  desc,
+  href,
+  avatar_emoji = '🐾',
+  avatar_color = '#faeef1',
+  contact,
+}) {
+  const id = Date.now();
+  const created_at = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  run(
+    `INSERT INTO friend_applications (id, name, desc, href, avatarEmoji, avatarColor, contact, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+    [id, name, desc, href, avatar_emoji, avatar_color, contact, created_at]
+  );
+  return id;
+}
+
 export function resetData() {
-  db.run('DELETE FROM tags');
-  db.run('DELETE FROM socials');
-  db.run('DELETE FROM about_boxes');
-  db.run('DELETE FROM diary');
-  db.run('DELETE FROM playlist');
-  db.run('DELETE FROM friends');
-  db.run('DELETE FROM friend_applications');
-  db.run('DELETE FROM section_visibility');
-  db.run('DELETE FROM basic');
-  
+  exec('DELETE FROM tags');
+  exec('DELETE FROM socials');
+  exec('DELETE FROM about_boxes');
+  exec('DELETE FROM diary');
+  exec('DELETE FROM playlist');
+  exec('DELETE FROM friends');
+  exec('DELETE FROM friend_applications');
+  exec('DELETE FROM section_visibility');
+  exec('DELETE FROM basic');
+
   initDefaultData();
   saveToFile();
   return getAllData();
 }
 
-// 创建备份
+function resolveSafeBackupPath(filename) {
+  if (typeof filename !== 'string' || !BACKUP_NAME_RE.test(filename)) {
+    throw new HttpError(400, '非法的备份文件名');
+  }
+
+  const backupRoot = path.resolve(BACKUP_DIR);
+  const filepath = path.resolve(backupRoot, filename);
+  if (path.dirname(filepath) !== backupRoot) {
+    throw new HttpError(400, '非法的备份路径');
+  }
+  return filepath;
+}
+
 export function createBackup() {
   const data = getAllData();
   const now = new Date();
   const date = now.toISOString().slice(0, 10).replace(/-/g, '.');
-  const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map(v => String(v).padStart(2, '0')).join('-');
+  const time = [now.getHours(), now.getMinutes(), now.getSeconds()]
+    .map((v) => String(v).padStart(2, '0'))
+    .join('-');
   const filename = `backup-${date}_${time}.json`;
-  const filepath = path.join(BACKUP_DIR, filename);
+  const filepath = resolveSafeBackupPath(filename);
   fs.writeFileSync(filepath, JSON.stringify(data, null, 2), 'utf-8');
   return filename;
 }
 
-// 获取备份列表
 export function getBackupList() {
-  const files = fs.readdirSync(BACKUP_DIR)
-    .filter(f => f.startsWith('backup-') && f.endsWith('.json'))
+  const files = fs
+    .readdirSync(BACKUP_DIR)
+    .filter((f) => BACKUP_NAME_RE.test(f))
     .sort()
     .reverse()
     .slice(0, 3);
-  
-  return files.map(f => {
-    // 匹配 backup-YYYY.MM.DD_HH-MM-SS.json 格式
+
+  return files.map((f) => {
     const match = f.match(/backup-(\d{4}\.\d{2}\.\d{2})_(\d{2}-\d{2}-\d{2})\.json/);
-    if (match) {
-      return {
-        filename: f,
-        date: match[1],
-        time: match[2].replace(/-/g, ':')
-      };
-    }
-    return null;
-  }).filter(Boolean);
+    return {
+      filename: f,
+      date: match[1],
+      time: match[2].replace(/-/g, ':'),
+    };
+  });
 }
 
-// 恢复备份
 export function restoreBackup(filename) {
-  const filepath = path.join(BACKUP_DIR, filename);
+  const filepath = resolveSafeBackupPath(filename);
   if (!fs.existsSync(filepath)) return false;
   const data = JSON.parse(fs.readFileSync(filepath, 'utf-8'));
+  if (!data || typeof data !== 'object' || !data.basic) {
+    throw new HttpError(400, '备份文件内容无效');
+  }
+  // Ensure required arrays exist for saveAllData
+  data.tags = Array.isArray(data.tags) ? data.tags : [];
+  data.socials = Array.isArray(data.socials) ? data.socials : [];
+  data.aboutBoxes = Array.isArray(data.aboutBoxes) ? data.aboutBoxes : [];
+  data.diary = Array.isArray(data.diary) ? data.diary : [];
+  data.playlist = Array.isArray(data.playlist) ? data.playlist : [];
+  data.friends = Array.isArray(data.friends) ? data.friends : [];
+  data.friend_applications = Array.isArray(data.friend_applications) ? data.friend_applications : [];
   saveAllData(data);
   return true;
 }
 
-// 删除备份
 export function deleteBackup(filename) {
-  const filepath = path.join(BACKUP_DIR, filename);
+  const filepath = resolveSafeBackupPath(filename);
   if (!fs.existsSync(filepath)) return false;
   fs.unlinkSync(filepath);
   return true;
 }
 
-// 验证密码
-export function verifyPassword(password) {
-  const admin = queryOne('SELECT * FROM admin WHERE id = 1');
-  return bcrypt.compareSync(password, admin.password);
+function getAdminRecord() {
+  return queryOne('SELECT * FROM admin WHERE id = 1');
 }
 
-// 修改密码
+function isStoredPasswordOneOf(candidates) {
+  const admin = getAdminRecord();
+  if (!admin?.password) return false;
+  return candidates.some((candidate) => {
+    try {
+      return bcrypt.compareSync(candidate, admin.password);
+    } catch {
+      return false;
+    }
+  });
+}
+
+export function isDefaultAdminPassword(password) {
+  return KNOWN_DEFAULT_PASSWORDS.includes(password);
+}
+
+export function verifyPassword(password) {
+  const admin = getAdminRecord();
+  if (!admin?.password || typeof password !== 'string') return false;
+  try {
+    return bcrypt.compareSync(password, admin.password);
+  } catch {
+    return false;
+  }
+}
+
 export function changePassword(newPassword) {
-  const hashed = bcrypt.hashSync(newPassword, 10);
+  const hashed = bcrypt.hashSync(newPassword, 12);
   run('UPDATE admin SET password = ? WHERE id = 1', [hashed]);
   return true;
 }
 
-// 修改用户名
 export function changeUsername(newUsername) {
   if (newUsername) {
     run('UPDATE admin SET username = ? WHERE id = 1', [newUsername]);
@@ -410,11 +620,7 @@ export function changeUsername(newUsername) {
   return true;
 }
 
-// 获取管理员信息
 export function getAdmin() {
-  return queryOne('SELECT id, username FROM admin WHERE id = 1');
-}
-
-export function getDatabase() {
-  return db;
+  const admin = queryOne('SELECT id, username FROM admin WHERE id = 1');
+  return admin;
 }

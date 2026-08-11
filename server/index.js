@@ -3,49 +3,84 @@ import session from 'express-session';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import config from './config.js';
 import { initDatabase } from './database.js';
+import { HttpError } from './utils/validate.js';
 import authRoutes from './routes/auth.js';
 import apiRoutes from './routes/api.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
-const PORT = process.env.PORT || 3000;
 
-// 中间件
+if (config.isProd) {
+  app.set('trust proxy', 1);
+}
+
+app.disable('x-powered-by');
+
 app.use(cors({
-  origin: true,
-  credentials: true
+  origin: config.corsOrigin,
+  credentials: true,
 }));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+
+app.use(express.json({ limit: config.jsonBodyLimit }));
+app.use(express.urlencoded({ extended: true, limit: config.jsonBodyLimit }));
+
 app.use(session({
-  secret: 'neko-site-secret-key-2024',
+  name: 'neko.sid',
+  secret: config.sessionSecret,
   resave: false,
   saveUninitialized: false,
   cookie: {
-    maxAge: 24 * 60 * 60 * 1000,
-    httpOnly: true
-  }
+    maxAge: config.sessionMaxAgeMs,
+    httpOnly: true,
+    secure: config.isProd,
+    sameSite: 'lax',
+  },
 }));
 
-// API 路由 - 必须在静态文件之前
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer-when-downgrade');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  next();
+});
+
 app.use('/api/auth', authRoutes);
 app.use('/api', apiRoutes);
 
-// 静态文件服务 - dist 目录
 app.use(express.static(path.join(__dirname, '..', 'dist')));
 
-// SPA 路由支持 - 所有其他请求返回 index.html
-app.get('*', (_req, res) => {
-  res.sendFile(path.join(__dirname, '..', 'dist', 'index.html'));
+app.get('*', (req, res, next) => {
+  if (req.path.startsWith('/api')) {
+    return res.status(404).json({ success: false, message: '接口不存在' });
+  }
+  const indexPath = path.join(__dirname, '..', 'dist', 'index.html');
+  res.sendFile(indexPath, (err) => {
+    if (err) next(err);
+  });
 });
 
-// 初始化数据库并启动服务器
+app.use((err, _req, res, _next) => {
+  const status = err.status || 500;
+  const expose = err.expose || err instanceof HttpError || status < 500;
+  if (status >= 500) {
+    console.error('[server]', err);
+  }
+  res.status(status).json({
+    success: false,
+    message: expose ? err.message : '服务器内部错误',
+  });
+});
+
 async function startServer() {
   await initDatabase();
-  app.listen(PORT, () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+  app.listen(config.port, () => {
+    console.log(`Server running on http://localhost:${config.port} (${config.nodeEnv})`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
