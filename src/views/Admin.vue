@@ -421,7 +421,7 @@
           </div>
           <div class="mb-4">
             <label class="form-label">新密码</label>
-            <input v-model="newPassword" type="password" class="form-input" placeholder="输入新密码（至少4位）">
+            <input v-model="newPassword" type="password" class="form-input" placeholder="输入新密码（至少8位）">
           </div>
           <div class="mb-4">
             <label class="form-label">确认密码</label>
@@ -933,14 +933,19 @@ async function deleteBackup(filename) {
 
 async function confirmReset() {
   if (!confirm('真的要重置所有内容为默认数据吗？此操作不可恢复！')) return
+  const password = window.prompt('请输入管理员密码以确认重置：')
+  if (!password) {
+    showToast('已取消重置', 'error')
+    return
+  }
   try {
-    const res = await axios.post('/api/auth/reset')
+    const res = await axios.post('/api/auth/reset', { password })
     if (res.data.success) {
       data.value = res.data.data
       showToast('数据已重置为默认', 'error')
     }
   } catch (err) {
-    showToast('重置失败', 'error')
+    showToast('重置失败: ' + (err.response?.data?.message || '未知错误'), 'error')
   }
 }
 
@@ -954,8 +959,8 @@ async function changePassword() {
     showToast('请输入新密码', 'error')
     return
   }
-  if (newPassword.value.length < 4) {
-    showToast('新密码长度不能少于4位', 'error')
+  if (newPassword.value.length < 8) {
+    showToast('新密码长度不能少于8位', 'error')
     return
   }
   if (newPassword.value !== confirmPassword.value) {
